@@ -139,12 +139,14 @@ someone else:
 
 1. Make sure their account is active, has a password and an email address it
    verified by email (not one an organization supplied through a passed-on link), and is not
-   blocked.
+   blocked. An account that signs in through Google, GitHub or an organization's
+   own connection cannot take the role: the provider is its way in, so it holds
+   no password and cannot be given one. The candidate sets a password in
+   **Account settings** if they do not have one yet.
 2. On **Accounts**, choose **Make operator** from the menu on their row if they
    are not an operator yet.
 3. Signed in as the bootstrap operator, click **Make bootstrap operator** on
-   their row, enter your current password, and confirm. An account with no
-   password sets one in **Account settings** first, or uses the command below.
+   their row, enter your current password, and confirm.
 
    Or, wherever the master key is at hand, run:
 

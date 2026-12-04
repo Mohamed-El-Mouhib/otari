@@ -480,7 +480,10 @@ class IdentityService:
         if target.email is None:
             raise BootstrapHandoverRefusedError("This account has no email address to sign in with")
         if target.hashed_password is None:
-            raise BootstrapHandoverRefusedError("This account has no password; its owner sets one first")
+            raise BootstrapHandoverRefusedError(
+                "This account has no password. An account a provider signs in cannot be given one, "
+                "so the role goes to an account that signs in with a password."
+            )
         if target.email_verified_at is None:
             raise BootstrapHandoverRefusedError("This account's email address is not verified yet")
         if target.email_proven_at is None:
@@ -558,8 +561,7 @@ class IdentityService:
             raise PasswordLinkUnavailableError("This account's address is blocked. Unblock it first.")
         if account.sign_in_means is SignInMeans.WITHOUT_PASSWORD:
             raise PasswordLinkUnavailableError(
-                "This account has no password and signs in with a provider or a passkey. "
-                "Once signed in, its owner can add a password from Account settings."
+                "This account has no password and signs in with a provider or a passkey."
             )
         if not await unverified_identity_is_claimable(self._organizations, account, open_signup=self._open_signup):
             raise PasswordLinkUnavailableError(

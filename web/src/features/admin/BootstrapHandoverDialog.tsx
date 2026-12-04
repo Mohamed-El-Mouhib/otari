@@ -89,8 +89,8 @@ export function BootstrapHandoverDialog({
       {hasPassword === false ? (
         <InfoBanner>
           Your account has no password, so it cannot hand over the role from the
-          dashboard. Set one in Account settings, or run{" "}
-          <code>otari operator handover</code> with the master key.
+          dashboard. Run <code>otari operator handover</code> with the master
+          key instead.
         </InfoBanner>
       ) : null}
       {hasPassword ? (
