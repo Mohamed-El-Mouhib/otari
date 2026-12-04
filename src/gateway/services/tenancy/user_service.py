@@ -61,6 +61,7 @@ from gateway.core.config import GatewayConfig
 from gateway.core.tokens import generate_token, hash_token, is_shared_token
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.exceptions.identity_exceptions import (
+    AccountSignsInWithAProviderError,
     CurrentPasswordIncorrectError,
     DisposableEmailAddressError,
     EmailAlreadyInUseError,
@@ -204,6 +205,10 @@ async def set_password(
     holds no password yet. The route owns that gate
     (`gateway.api.routes.auth_password`); this function does not re-derive it.
 
+    A first password is refused for an account a provider signs in, which raises
+    ``AccountSignsInWithAProviderError``. Replacing a password the account already
+    holds is not that case.
+
     NOTE: Holding no password is not evidence of deployment authority. An account
     provisioned by an organization's own connection holds none either, so callers
     must state ``authority`` from what the caller proved rather than from the state
@@ -256,15 +261,20 @@ async def set_password(
     # Locked and re-read before the branch below, because that branch decides from what the account
     # holds now. A provider sign-in holds this same lock across its own checks, so without it this
     # read lands before that sign-in commits while the write below lands after, which moves the date
-    # the address became usable. It orders the two writers and refuses neither: an account can still
-    # come out holding a password and a provider, because nothing here refuses the second kind.
-    await UserRepository(db).lock(identity.id)
+    # the address became usable.
+    users = UserRepository(db)
+    await users.lock(identity.id)
     await db.refresh(identity)
     # The caller proved a password against a row this lock did not cover, because the check above
     # commits where no caller holds a block and a commit drops every row lock. So the proof is asked
     # again here, where nothing commits between this read and the write below.
     if proved_hash is not None and identity.hashed_password != proved_hash:
         raise CurrentPasswordIncorrectError
+    # Taken before the branch that claims an address, so a refused call records nothing.
+    if identity.hashed_password is None and not await users.lock_for_a_first_password(identity.id):
+        await db.refresh(identity)
+        assert identity.oauth_provider is not None  # the only condition that statement refuses on
+        raise AccountSignsInWithAProviderError(provider_label(identity.oauth_provider))
     if email is not None:
         identity.email = await _claimable_email(db, identity, email)
         record_address(identity, now=datetime.now(UTC), authority=authority)

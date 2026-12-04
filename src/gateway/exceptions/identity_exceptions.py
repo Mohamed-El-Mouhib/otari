@@ -671,6 +671,25 @@ class EmailAlreadyInUseError(TenancyConflictError):
         )
 
 
+class AccountSignsInWithAProviderError(TenancyConflictError):
+    """A first password asked for by an account a provider signs in.
+
+    An account has one kind of credential, so the provider it names is its way in and a password
+    would be a second one. ``provider`` is the provider's label rather than the value the account
+    names, because an organization's own connection is keyed by an issuer that means nothing to
+    whoever reads a refusal.
+
+    NOTE: This refuses adding a password, not changing one. An account that holds both already can
+    use the password, so refusing the change as well would take away the one credential it has.
+    """
+
+    def __init__(self, provider: str) -> None:
+        super().__init__(
+            f"This account signs in with {provider}, so it cannot also hold a password. "
+            "Each way of signing in is its own account."
+        )
+
+
 class PasswordLinkUnavailableError(TenancyConflictError):
     """An account cannot be given a usable password right now."""
 
