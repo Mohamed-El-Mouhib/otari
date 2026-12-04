@@ -604,6 +604,11 @@ export interface paths {
          *     member who forgot their password, send them a link with
          *     ``POST /api/v1/admin/users/{user_id}/password-link``.
          *
+         *     Refused with 409 for an account that signs in through a provider and holds no
+         *     password: an account has one way in, and the provider it names is that way, so
+         *     a password would be a second one. An account that holds both already can still
+         *     change the password it has.
+         *
          *     Every other session this identity holds ends, the caller's own excepted, so
          *     a cookie stolen before the change does not outlive it.
          */
