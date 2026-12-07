@@ -384,7 +384,7 @@ is a core feature, switched by `feedback_enabled`, which is off by default.
 
 Cross-cutting modules that several domains import. They stay where they are.
 
-- Services: `url_safety.py`, `secret_box.py`, `file_extractors.py`
+- Services: `url_safety.py`, `secret_box.py`, `file_extractors.py`, `_run_to_completion.py`
 - Repositories: `base_repository.py`
 - Exceptions: `_base.py`, `shared_exceptions.py`
 - Models: `base.py`, `money.py`, `secret_fields.py`

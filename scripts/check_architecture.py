@@ -1075,6 +1075,7 @@ DOMAIN_PACKAGE_LAYERS = ("gateway/services", "gateway/repositories")
 FLAT_MODULE_BASELINE = (
     "gateway/repositories/base_repository.py",
     "gateway/repositories/users_repository.py",
+    "gateway/services/_run_to_completion.py",
     "gateway/services/_tool_loop.py",
     "gateway/services/agent_telemetry_admin_service.py",
     "gateway/services/agent_telemetry_service.py",

@@ -47,7 +47,7 @@ from gateway.log_config import logger
 from gateway.models.pricing import REPORTED_SOURCE, PriceSource, SettledSource
 from gateway.models.tools import WebTool
 from gateway.ports.billing_port import FUNDS_CHECK_UNAVAILABLE_DETAIL, InsufficientFundsError, ToolUse
-from gateway.services.tools._run_to_completion import run_to_completion
+from gateway.services._run_to_completion import run_to_completion
 from gateway.services.tools._tool_prices import unfunded_tool_detail
 from gateway.services.tools._web_access import web_access_disabled_refusal
 from gateway.services.tools._web_search import (
