@@ -151,6 +151,7 @@ from gateway.core.metered_pricing import (
     priced_per_request,
     quantize_cost,
 )
+from gateway.core.run_to_completion import run_to_completion
 from gateway.core.settings.tools import effective_web_search_max_calls
 from gateway.core.unit_of_work import UnitOfWork
 from gateway.core.usage import (
@@ -440,7 +441,6 @@ from gateway.services.tools import (
     read_web_fetch_max_uses,
     read_web_search_max_uses,
     refuse_shadowed_builtin_tools,
-    run_to_completion,
     screened_backend,
     tools_to_price,
     unfunded_tool_detail,
@@ -788,10 +788,14 @@ class RequestContext:
         api_key: APIKey | None = None,
         session: bool = False,
         requested_model: str | None = None,
+        settled_vision: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         # The model name as the caller sent it, before an alias or a policy resolved it.
         self.requested_model = requested_model
+        # Retries the describe spend whose row or commit failed after normalization, so a
+        # request that is served still charges it. None when every side-call was billed.
+        self.settled_vision = settled_vision
         # The key that authenticated the request; ``None`` for the master key and a session principal.
         self.api_key = api_key
         # Whether a dashboard session (the Playground) made the request, which MCP access binds as its user.
@@ -1891,7 +1895,23 @@ async def _serve_from_hosted_credential(
     return served
 
 
-async def _bill_vision_side_call(
+@dataclass(frozen=True)
+class VisionBill:
+    """The two halves of a describe side-call's bill, so each can be retried on its own.
+
+    ``cost`` is what the usage row priced, ``None`` when there is nothing to meter. ``user_id``,
+    ``strategy`` and ``counts_toward_budget`` are what the spend commit settles on. The row and the
+    commit are kept apart because the row is written once and committed by the log writer, so a retry
+    that re-ran it would bill the describe call twice.
+    """
+
+    user_id: str
+    strategy: str
+    counts_toward_budget: bool
+    cost: Decimal | None = None
+
+
+async def _log_vision_side_call(
     *,
     db: AsyncSession,
     log_writer: LogWriter,
@@ -1906,26 +1926,27 @@ async def _bill_vision_side_call(
     source_label: str | None = None,
     safety_identifier: str | None = None,
     started: datetime | None = None,
-) -> None:
-    """Meter and bill a vision describe side-call made during normalization.
+) -> VisionBill | None:
+    """Meter a vision describe side-call made during normalization, returning what it owes.
 
     The describe model already ran (to caption an image for a text-only target
     model), so its cost is recorded as its own usage-log row for the configured
-    vision model and committed directly to ``users.spend``. It is intentionally
-    not gated or refundable: the cost is already incurred, so a budget reject
-    here would lose it, and refunding the main request must not erase it.
-    No-op when no vision model is configured or its selector can't be parsed.
-    ``started`` is when the enclosing request started, the time its price's
-    clock rules are read at.
+    vision model and handed back for :func:`_commit_vision_bill` to commit to
+    ``users.spend``. It is intentionally not gated or refundable: the cost is
+    already incurred, so a budget reject here would lose it, and refunding the
+    main request must not erase it.
+    ``None`` when there is nothing to bill: no vision model is configured or its
+    selector can't be parsed. ``started`` is when the enclosing request started,
+    the time its price's clock rules are read at.
     """
     model_selector = config.vision_describe_model
     if not model_selector:
-        return
+        return None
     try:
         resolved = resolve_provider_selector(config, model_selector)
     except (ValueError, AnyLLMError):
         logger.warning("vision billing: cannot parse vision_describe_model %r", model_selector)
-        return
+        return None
     # Key the side-call's usage/pricing on the instance, matching how the main
     # request is billed (the vision call itself routes via the same resolver).
     # latency_ms is intentionally left NULL: this row bills the describe model as
@@ -1949,21 +1970,32 @@ async def _bill_vision_side_call(
         safety_identifier=safety_identifier,
         request_facts=PriceFacts(at=started),
     )
-    # Commit the spend directly via an unreserved handle (no held estimate to
-    # release): this just adds the actual cost to users.spend. When the request is
-    # budget-exempt the handle carries counts_toward_budget=False, so the cost is
-    # logged on its own row but never folded into users.spend.
+    return VisionBill(
+        user_id=user_id,
+        strategy=config.budget_strategy,
+        counts_toward_budget=counts_toward_budget,
+        cost=cost,
+    )
+
+
+async def _commit_vision_bill(db: AsyncSession, bill: VisionBill) -> None:
+    """Add a describe side-call's cost to ``users.spend``, through an unreserved handle.
+
+    The row is already written, so this only moves the spend. When the request is
+    budget-exempt the handle carries ``counts_toward_budget=False``, so the cost is
+    logged on its own row but never folded into ``users.spend``.
+    """
     await reconcile_reservation(
         db,
         ReservationHandle(
-            user_id=user_id,
+            user_id=bill.user_id,
             estimate=ZERO,
             reserved=False,
-            strategy=config.budget_strategy,
-            counts_toward_budget=counts_toward_budget,
+            strategy=bill.strategy,
+            counts_toward_budget=bill.counts_toward_budget,
             scope_ceilings=(),
         ),
-        cost or Decimal(0),
+        bill.cost or Decimal(0),
     )
 
 
@@ -3212,8 +3244,14 @@ async def resolve_request_context(
                 api_key=hosted.api_key, api_base=hosted.api_base, client_args=dict(hosted.client_args or {})
             )
 
+        # The describe usage row the last successful log wrote, so a failure after it
+        # is retried as a spend commit alone rather than as a second row.
+        vision_row: VisionBill | None = None
+
         async def _bill_vision(usage: CompletionUsage) -> None:
-            await _bill_vision_side_call(
+            nonlocal vision_row
+            vision_row = None
+            bill = await _log_vision_side_call(
                 db=db,
                 log_writer=log_writer,
                 config=config,
@@ -3228,6 +3266,10 @@ async def resolve_request_context(
                 safety_identifier=upstream_user,
                 started=price_facts.at,
             )
+            if bill is None:
+                return
+            vision_row = bill
+            await _commit_vision_bill(db, bill)
 
         def _take_vision_usage(exc: BaseException) -> CompletionUsage | None:
             # A pass that runs an image describe call and then ends before the
@@ -3238,11 +3280,35 @@ async def resolve_request_context(
                 attach_vision_usage(exc, None)
             return usage
 
-        # The describe usage a row failed to bill after normalization, carried to
-        # whichever handler ends the request so the spend is still written.
-        unbilled_vision: CompletionUsage | None = None
+        async def _retry_vision_bill(bill: VisionBill | None) -> None:
+            # Only the half that failed is retried: the row is committed by the log
+            # writer, so running it again would bill one describe call twice.
+            if bill is None:
+                return
+            try:
+                if bill.cost is not None:
+                    await _commit_vision_bill(db, bill)
+            except Exception as exc:  # noqa: BLE001 - a spend that cannot be committed is logged, never raised
+                logger.error("vision spend could not be committed: %s", exc)
 
-        async def _settle_before_refusing(refusal: BaseException | None, stranded: CompletionUsage | None) -> None:
+        # The describe bill a row or a commit failed to finish, carried to whichever
+        # handler ends the request so the side-call's spend is still written.
+        unbilled_vision: CompletionUsage | None = None
+        stranded_bill: VisionBill | None = None
+
+        async def _settle_served_vision() -> None:
+            # A request that is served still owes its describe spend, whatever the
+            # row or the commit that failed on the way. The retry ends before
+            # dispatch, so it writes on the request's own session as the bill would.
+            nonlocal unbilled_vision, stranded_bill
+            usage, bill = unbilled_vision, stranded_bill
+            unbilled_vision = stranded_bill = None
+            if usage is not None:
+                await _bill_vision(usage)
+            else:
+                await _retry_vision_bill(bill)
+
+        async def _settle_before_refusing(refusal: BaseException | None) -> None:
             # Billing writes on the request's session, and a cancellation that
             # arrives there would cut the write off with the request, so on a drop
             # it runs to completion and is raised again once it has. A billing
@@ -3251,18 +3317,24 @@ async def resolve_request_context(
             dropped = isinstance(refusal, asyncio.CancelledError)
             usage = _take_vision_usage(refusal) if refusal is not None else None
             if usage is None:
-                usage = stranded
-            if usage is not None:
-                try:
-                    if dropped:
-                        await run_to_completion(_bill_vision(usage))
-                    else:
+                usage = unbilled_vision
+
+            async def settle() -> None:
+                if usage is not None:
+                    try:
                         await _bill_vision(usage)
-                except asyncio.CancelledError:
-                    logger.warning("vision billing was cut off for a dropped request")
-                except Exception as exc:  # noqa: BLE001 - never raised in place of the refusal
-                    logger.error("vision billing failed as the request ended: %s", exc)
-            await refund_reservation(db, reservation)
+                    except Exception as exc:  # noqa: BLE001 - never raised in place of the refusal
+                        logger.error("vision billing failed as the request ended: %s", exc)
+                else:
+                    await _retry_vision_bill(stranded_bill)
+                await refund_reservation(db, reservation)
+
+            if dropped:
+                # The bill and the release are one piece of work, so a cancel that
+                # lands between them cannot leave the hold open with the spend written.
+                await run_to_completion(settle())
+            else:
+                await settle()
 
         try:
             # The caller's own workspace, not the resolved one: the key's for
@@ -3296,16 +3368,17 @@ async def resolve_request_context(
             # vision spend is committed independently and stays billed).
             if vision_usage is not None:
                 try:
-                    await _bill_vision(vision_usage)
-                except asyncio.CancelledError:
-                    # The describe call is already paid for and the pass returned,
-                    # so the row is written to the end rather than lost with the drop.
+                    # The describe call is already paid for, so the bill runs to its
+                    # end under a cancellation rather than being interrupted and then
+                    # started again: the row is written once either way.
                     await run_to_completion(_bill_vision(vision_usage))
-                    raise
-                except Exception as exc:  # noqa: BLE001 - a failed row still refunds and refuses
-                    # Retried in the handlers below, so however this request then
-                    # ends the describe spend is written before the hold goes.
-                    unbilled_vision = vision_usage
+                except Exception as exc:  # noqa: BLE001 - a failed bill still refunds and refuses
+                    # Whatever the bill reached is carried to the handlers below, so
+                    # the describe spend is written before the hold goes without
+                    # writing the usage row a second time.
+                    stranded_bill = vision_row
+                    if stranded_bill is None:
+                        unbilled_vision = vision_usage
                     logger.error("vision billing failed after normalization: %s", exc)
             # Attachments expanded the payload, so the stored inputs must
             # follow or a later fallover would reprice against the pre-
@@ -3334,18 +3407,18 @@ async def resolve_request_context(
                     strategy=config.budget_strategy,
                 )
         except HTTPException:
-            await _settle_before_refusing(None, unbilled_vision)
+            await _settle_before_refusing(None)
             raise
         except asyncio.CancelledError as exc:
             # A client that disconnects during an attachment upload, which can run
             # for minutes. A describe call it ran was still paid for, and the
             # usage rides on the instance the request is already unwinding.
-            await _settle_before_refusing(exc, unbilled_vision)
+            await _settle_before_refusing(exc)
             raise
         except TenancyError as exc:
             # A refusal a content pass raised after running a describe call carries
             # that call's usage; the request is refused as it was, and still billed.
-            await _settle_before_refusing(exc, unbilled_vision)
+            await _settle_before_refusing(exc)
             raise domain_error(adapter, exc) from exc
         except CountryNotServedError as exc:
             await refund_reservation(db, reservation)
@@ -3368,7 +3441,7 @@ async def resolve_request_context(
             )
             raise _country_refusal(adapter, detail) from exc
         except Exception as exc:
-            await _settle_before_refusing(None, unbilled_vision)
+            await _settle_before_refusing(None)
             logger.error("Request setup failed after reservation: %s", exc)
             raise adapter.error(
                 500,
@@ -3458,6 +3531,7 @@ async def resolve_request_context(
         api_key=api_key,
         session=session_principal is not None,
         requested_model=model,
+        settled_vision=_settle_served_vision,
     )
 
 

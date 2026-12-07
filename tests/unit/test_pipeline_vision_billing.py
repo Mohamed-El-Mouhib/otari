@@ -2,9 +2,10 @@
 
 The vision describe call happens inside ``normalize_messages``, so by the time
 the reservation top-up runs its cost is already incurred. These tests pin the
-guarantee documented on ``_bill_vision_side_call``: the side-call is billed
+guarantee documented on ``_log_vision_side_call``: the side-call is billed
 even when the top-up rejects with 402, while the main reservation is still
-refunded.
+refunded. The row and the spend commit are settled apart, so a retry after
+either fails never writes the row a second time.
 """
 
 import asyncio
@@ -342,7 +343,9 @@ async def test_a_dropped_request_bills_the_describe_call_before_it_refunds(
 
 
 @pytest.mark.asyncio
-async def test_a_row_that_failed_to_bill_still_refunds_and_still_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_failed_describe_row_is_retried_as_a_402_refusal_ends_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A failed describe row is retried as the request ends, so its spend lands before the refund."""
     recorder = _Recorder()
     recorder.install(monkeypatch, topup_status=402)
@@ -366,3 +369,100 @@ async def test_a_row_that_failed_to_bill_still_refunds_and_still_serves(monkeypa
     assert len(recorder.usage_logged) == 1
     assert recorder.reconciled == [0.01]
     assert recorder.refunded == 1
+
+
+def _counting_reconcile(
+    monkeypatch: pytest.MonkeyPatch, on_first: Callable[[], Awaitable[None]] | None = None
+) -> list[float]:
+    """Count a describe spend commit, optionally doing something on the first one before it raises."""
+    calls: list[float] = []
+
+    async def reconcile(db: Any, handle: Any, actual_cost: float) -> None:
+        calls.append(actual_cost)
+        if on_first is not None and len(calls) == 1:
+            await on_first()
+        return None
+
+    monkeypatch.setattr(pipeline, "reconcile_reservation", reconcile)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_describe_spend_commit_bills_one_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A drop that lands inside the spend commit waits for the bill rather than starting a second one."""
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=None)
+    inside = asyncio.Event()
+    commits: list[float] = []
+
+    async def slow_commit(db: Any, handle: Any, actual_cost: float) -> None:
+        commits.append(actual_cost)
+        inside.set()
+        # The commit is in flight when the drop lands, as an UPDATE on the wire is.
+        await asyncio.sleep(0.05)
+        recorder.reconciled.append(actual_cost)
+
+    monkeypatch.setattr(pipeline, "reconcile_reservation", slow_commit)
+
+    task = asyncio.create_task(_resolve(_config()))
+    await inside.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(recorder.usage_logged) == 1
+    assert commits == [0.01]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_describe_spend_commit_is_retried_without_a_second_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The row is already written when the commit fails, so the retry commits the spend alone."""
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=402)
+    calls: list[float] = []
+
+    async def reconcile(db: Any, handle: Any, actual_cost: float) -> None:
+        calls.append(actual_cost)
+        if len(calls) == 1:
+            raise RuntimeError("the spend update could not be committed")
+        recorder.reconciled.append(actual_cost)
+
+    monkeypatch.setattr(pipeline, "reconcile_reservation", reconcile)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _resolve(_config())
+
+    assert exc_info.value.status_code == 402
+    # One row for the describe call, and the spend it priced committed once by the retry.
+    assert len(recorder.usage_logged) == 1
+    assert calls == [0.01, 0.01]
+    assert recorder.reconciled == [0.01]
+
+
+@pytest.mark.asyncio
+async def test_a_served_request_retries_a_describe_spend_that_failed_to_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request that is served still owes the describe spend its failed commit dropped."""
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=None)
+    calls: list[float] = []
+
+    async def reconcile(db: Any, handle: Any, actual_cost: float) -> None:
+        calls.append(actual_cost)
+        if len(calls) == 1:
+            raise RuntimeError("the spend update could not be committed")
+        recorder.reconciled.append(actual_cost)
+
+    monkeypatch.setattr(pipeline, "reconcile_reservation", reconcile)
+
+    ctx = await _resolve(_config())
+
+    assert ctx.settled_vision is not None
+    await ctx.settled_vision()
+    assert len(recorder.usage_logged) == 1
+    assert calls == [0.01, 0.01]
+    assert recorder.reconciled == [0.01]
+    assert recorder.refunded == 0

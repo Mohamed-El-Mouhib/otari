@@ -2079,7 +2079,6 @@ SERVICE_ROOT_EXPORT_BASELINE: dict[str, tuple[str, ...]] = {
         "run_direct_search",
         "run_sandbox_credential_refresher",
         "run_search_tool_refresher",
-        "run_to_completion",
         "sandbox_api_key",
         "sandbox_credential_status",
         "screened_backend",
