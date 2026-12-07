@@ -125,6 +125,13 @@ class NormalizationStats:
             total_tokens=self.vision_prompt_tokens + self.vision_completion_tokens,
         )
 
+    def vision_only(self) -> NormalizationStats:
+        """A tally of just the describe calls, for a pass that was abandoned partway."""
+        return NormalizationStats(
+            vision_prompt_tokens=self.vision_prompt_tokens,
+            vision_completion_tokens=self.vision_completion_tokens,
+        )
+
 
 # Uploads ``(data, mime, filename)`` to the provider's own file storage and
 # returns the URI a request can reference it by.
@@ -840,8 +847,13 @@ async def normalize_messages(
     sandbox_requested: bool = False,
     provider_container: bool = False,
     inline_limit: InlineLimit | None = None,
+    stats: NormalizationStats | None = None,
 ) -> tuple[list[dict[str, Any]], NormalizationStats]:
     """Return (possibly-rewritten messages, stats).
+
+    ``stats`` is a tally the caller owns, filled as this pass goes: a refusal
+    raised partway leaves what the pass already did on it, so the describe calls
+    it ran are still billed.
 
     ``workspace_id`` confines ``file_id`` resolution to one workspace, and is the
     workspace of the API key that authenticated the request. ``None`` means "any",
@@ -886,7 +898,7 @@ async def normalize_messages(
         InlineAttachmentsTooLargeError: attachments pass ``inline_limit`` and could not be moved.
         ProviderUploadFailedError: a block past the depth bound, or one that could not be resolved.
     """
-    stats = NormalizationStats()
+    stats = NormalizationStats() if stats is None else stats
     if not isinstance(messages, list):
         return messages, stats
 
@@ -979,5 +991,8 @@ async def normalize_messages(
         )
     if inline_limit is not None and stats.oversized:
         # The provider would refuse the request anyway; refusing it here names the cause.
-        raise InlineAttachmentsTooLargeError(inline_limit.max_bytes)
+        refusal = InlineAttachmentsTooLargeError(inline_limit.max_bytes)
+        # Describe calls already ran and were paid for; the caller bills them as it refuses.
+        refusal.vision_usage = stats.vision_usage()
+        raise refusal
     return out, stats

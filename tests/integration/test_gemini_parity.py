@@ -25,10 +25,10 @@ from fastapi.testclient import TestClient
 from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
-from gateway.core.config import API_KEY_HEADER, API_ROOT, GatewayConfig
+from gateway.core.config import API_KEY_HEADER, API_ROOT, GatewayConfig, ModelCapabilityConfig
 from gateway.services.files import FileService
 
-from .conftest import build_test_client
+from .conftest import ALL_KEY_SCOPES, build_test_client
 
 _GEMINI = "gemini:gemini-2.5-flash"
 _SANDBOX_URL = "http://127.0.0.1:9999/sandbox"
@@ -188,16 +188,16 @@ def small_inline_client(test_config: GatewayConfig, clean_database: None) -> Gen
         master_key=test_config.master_key,
         auto_migrate=False,
         require_pricing=False,
-        providers={"gemini": {"api_key": "g-key"}},
+        providers={"gemini": {"api_key": "g-key"}, "openai": {"api_key": "sk-openai"}},
         files_gemini_inline_max_bytes=100,
     )
     yield from build_test_client(config)
 
 
-def _key_header(client: TestClient, test_config: GatewayConfig) -> dict[str, str]:
+def _key_header(client: TestClient, test_config: GatewayConfig, scopes: list[str] | None = None) -> dict[str, str]:
     created = client.post(
         f"{API_ROOT}/keys",
-        json={"key_name": "gemini-inline"},
+        json={"key_name": "gemini-inline", **({"scopes": scopes} if scopes else {})},
         headers={API_KEY_HEADER: f"Bearer {test_config.master_key}"},
     )
     assert created.status_code in (200, 201), created.text
@@ -268,6 +268,88 @@ def test_an_attachment_that_cannot_be_moved_is_refused_on_messages_too(
     assert response.status_code == 400, response.text
     assert "inline" in response.text
     assert seen == {}
+
+
+_IMAGE_PART = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+
+def _describe_call(usage: CompletionUsage) -> AsyncMock:
+    """A vision describe side-call that succeeds and reports ``usage``."""
+    return AsyncMock(
+        return_value=ChatCompletion(
+            id="describe",
+            object="chat.completion",
+            created=0,
+            model="gpt-4o-mini",
+            choices=[
+                Choice(
+                    index=0, message=ChatCompletionMessage(role="assistant", content="a chart"), finish_reason="stop"
+                )
+            ],
+            usage=usage,
+        )
+    )
+
+
+def _vision_rows(client: TestClient, master_key_header: dict[str, str]) -> list[dict[str, Any]]:
+    rows = client.get(f"{API_ROOT}/usage", params={"endpoint": "/v1/chat/completions"}, headers=master_key_header)
+    assert rows.status_code == 200, rows.text
+    return [row for row in rows.json() if row["model"] == "gpt-4o-mini"]
+
+
+def _text_only_gemini(config: GatewayConfig) -> None:
+    """Make the shared client's Gemini target text-only so an image is captioned rather than passed through."""
+    config.model_capabilities["gemini:gemini-2.5-flash"] = ModelCapabilityConfig(
+        supports_image=False, supports_pdf=False
+    )
+    config.vision_strategy = "describe"
+    config.vision_describe_model = "openai:gpt-4o-mini"
+
+
+def test_a_describe_call_before_a_later_refusal_is_billed_once(
+    small_inline_client: TestClient, test_config: GatewayConfig, master_key_header: dict[str, str]
+) -> None:
+    """The image is captioned, then a foreign file is refused: the caption was paid for and is still billed.
+
+    The describe call is the vision model's own spend, incurred before the refusal, and refunding the
+    main reservation must not drop it.
+    """
+    _text_only_gemini(cast(Any, small_inline_client.app).state.config)
+    headers = _key_header(small_inline_client, test_config, scopes=ALL_KEY_SCOPES)
+    foreign = {"type": "file", "file": {"file_id": "file_foreign"}}
+    describe = _describe_call(CompletionUsage(prompt_tokens=40, completion_tokens=10, total_tokens=50))
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr("gateway.services.vision.acompletion", describe)
+        patched.setattr(FileService, "staged_upload", AsyncMock(return_value=None))
+        response, seen = _post_chat(small_inline_client, headers, _chat_body(content=[_IMAGE_PART, foreign]))
+
+    assert response.status_code == 400, response.text
+    assert "file_foreign" in response.text
+    assert seen == {}
+    assert describe.await_count == 1
+    rows = _vision_rows(small_inline_client, master_key_header)
+    assert len(rows) == 1
+    assert rows[0]["prompt_tokens"] == 40
+    assert rows[0]["completion_tokens"] == 10
+
+
+def test_a_describe_call_on_a_served_request_is_billed_once(
+    small_inline_client: TestClient, test_config: GatewayConfig, master_key_header: dict[str, str]
+) -> None:
+    _text_only_gemini(cast(Any, small_inline_client.app).state.config)
+    headers = _key_header(small_inline_client, test_config)
+    describe = _describe_call(CompletionUsage(prompt_tokens=40, completion_tokens=10, total_tokens=50))
+
+    with patch("gateway.services.vision.acompletion", new=describe):
+        response, seen = _post_chat(small_inline_client, headers, _chat_body(content=[_IMAGE_PART]))
+
+    assert response.status_code == 200, response.text
+    assert seen
+    rows = _vision_rows(small_inline_client, master_key_header)
+    assert len(rows) == 1
+    assert rows[0]["prompt_tokens"] == 40
+    assert rows[0]["completion_tokens"] == 10
 
 
 def test_gemini_is_served_on_responses(client: TestClient, api_key_header: dict[str, str]) -> None:

@@ -3210,6 +3210,33 @@ async def resolve_request_context(
                 api_key=hosted.api_key, api_base=hosted.api_base, client_args=dict(hosted.client_args or {})
             )
 
+        async def _bill_vision(usage: CompletionUsage) -> None:
+            await _bill_vision_side_call(
+                db=db,
+                log_writer=log_writer,
+                config=config,
+                api_key_id=api_key_id,
+                user_id=user_id,
+                endpoint=adapter.endpoint,
+                usage=usage,
+                counts_toward_budget=not budget_exempt,
+                request_id=request_id,
+                tags=tags,
+                source_label=_session_trace_id(session, workspace_id, user_id, api_key_id),
+                safety_identifier=upstream_user,
+                started=price_facts.at,
+            )
+
+        async def _bill_refused_vision_side_call(exc: BaseException) -> None:
+            # A pass that runs an image describe call and then refuses the request
+            # has already paid for it, so the refusal's usage is billed as it leaves.
+            # Setting it to None keeps a refusal billed once.
+            if not isinstance(exc, TenancyError) or exc.vision_usage is None:
+                return
+            usage = exc.vision_usage
+            exc.vision_usage = None
+            await _bill_vision(usage)
+
         try:
             # The caller's own workspace, not the resolved one: the key's for
             # a keyed request, the session's for a Playground one, and None
@@ -3241,21 +3268,7 @@ async def resolve_request_context(
             # in the except path releases only the main reservation; the
             # vision spend is committed independently and stays billed).
             if vision_usage is not None:
-                await _bill_vision_side_call(
-                    db=db,
-                    log_writer=log_writer,
-                    config=config,
-                    api_key_id=api_key_id,
-                    user_id=user_id,
-                    endpoint=adapter.endpoint,
-                    usage=vision_usage,
-                    counts_toward_budget=not budget_exempt,
-                    request_id=request_id,
-                    tags=tags,
-                    source_label=_session_trace_id(session, workspace_id, user_id, api_key_id),
-                    safety_identifier=upstream_user,
-                    started=price_facts.at,
-                )
+                await _bill_vision(vision_usage)
             # Attachments expanded the payload, so the stored inputs must
             # follow or a later fallover would reprice against the pre-
             # normalization size.
@@ -3290,9 +3303,11 @@ async def resolve_request_context(
             await refund_reservation(db, reservation)
             raise
         except TenancyError as exc:
+            await _bill_refused_vision_side_call(exc)
             await refund_reservation(db, reservation)
             raise domain_error(adapter, exc) from exc
         except CountryNotServedError as exc:
+            await _bill_refused_vision_side_call(exc)
             await refund_reservation(db, reservation)
             detail = exc.gate.refusal_detail(model)
             await log_gateway_rejection(
@@ -3313,6 +3328,7 @@ async def resolve_request_context(
             )
             raise _country_refusal(adapter, detail) from exc
         except Exception as exc:
+            await _bill_refused_vision_side_call(exc)
             await refund_reservation(db, reservation)
             logger.error("Request setup failed after reservation: %s", exc)
             raise adapter.error(

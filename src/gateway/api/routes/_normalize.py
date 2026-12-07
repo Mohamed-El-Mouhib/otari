@@ -239,6 +239,9 @@ async def normalize_request_messages(
     """
     if provider is None:
         return messages, NormalizationStats()
+    # Owned here so a refused pass still hands back what it already did, the
+    # describe calls it ran and was charged for.
+    stats = NormalizationStats()
     try:
         caps = resolve_capabilities(config, provider, model, instance=instance)
         inline_limit = inline_limit_for(
@@ -265,8 +268,12 @@ async def normalize_request_messages(
             sandbox_requested=sandbox_requested,
             provider_container=provider_container,
             inline_limit=inline_limit,
+            stats=stats,
         )
-    except (KeyScopeMissingError, ProviderAttachmentError, InlineAttachmentsTooLargeError):
+    except (KeyScopeMissingError, ProviderAttachmentError, InlineAttachmentsTooLargeError) as exc:
+        # Describe calls already ran and were paid for; this refusal still bills them.
+        if exc.vision_usage is None:
+            exc.vision_usage = stats.vision_usage()
         raise
     except Exception as exc:  # noqa: BLE001 - never fail the request or leak the reservation
         if provider_container:
@@ -274,9 +281,13 @@ async def normalize_request_messages(
             # and all, so forwarding it would hand the provider the caller's own
             # file ids. That is what this path exists to stop.
             logger.warning("content normalization failed for a provider container: %s", exc)
-            raise ProviderUploadFailedError from exc
+            refusal = ProviderUploadFailedError()
+            refusal.vision_usage = stats.vision_usage()
+            raise refusal from exc
         logger.warning("content normalization failed; forwarding messages unchanged: %s", exc)
-        return messages, NormalizationStats()
+        # The payload is forwarded as it arrived, so nothing the abandoned pass
+        # staged applies; only the describe calls it was charged for do.
+        return messages, stats.vision_only()
     return normalized, stats
 
 

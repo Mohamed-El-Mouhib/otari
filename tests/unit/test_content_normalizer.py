@@ -1310,6 +1310,36 @@ async def test_an_attachment_that_cannot_be_moved_refuses_the_request(upload: An
 
 
 @pytest.mark.asyncio
+async def test_a_refusal_carries_the_describe_usage_it_already_ran(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A describe call is paid for before a later block refuses, so the refusal names its usage."""
+    usage = CompletionUsage(prompt_tokens=11, completion_tokens=7, total_tokens=18)
+
+    async def fake_describe(config: GatewayConfig, data_url: str, **_: Any) -> tuple[str | None, CompletionUsage]:
+        return "a red circle", usage
+
+    monkeypatch.setattr(cn, "describe_image", fake_describe)
+    stats = cn.NormalizationStats()
+    # Images are captioned (text-only) while PDFs go to the provider natively, so this one is refused on upload.
+    caps = Capabilities(image=False, pdf=True, source="test")
+
+    with pytest.raises(InlineAttachmentsTooLargeError) as refused:
+        await normalize_messages(
+            [*_image_msg(), _document_msg(200)],
+            config=GatewayConfig(vision_strategy="describe"),
+            caps=caps,
+            fmt="openai",
+            files=None,
+            user_id="u",
+            may_read_files=True,
+            inline_limit=cn.InlineLimit(max_bytes=100),
+            stats=stats,
+        )
+
+    assert refused.value.vision_usage == usage
+    assert stats.vision_usage() == usage
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("block", "refused"),
     [
