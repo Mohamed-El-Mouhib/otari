@@ -71,7 +71,7 @@ from gateway.services.inference import (
 )
 from gateway.services.log_writer import LogWriter
 from gateway.services.pricing import PriceFacts, estimate_video_cost, video_rate
-from gateway.services.provider_kwargs import ResolvedProvider, reaches_organization_key
+from gateway.services.provider_kwargs import ResolvedProvider, serves_on_organization_key
 from gateway.services.upstream_redaction import redact_upstream_message
 from gateway.services.workspace_scope import organization_for_workspace_id, resolve_workspace_id
 from gateway.types.key_scope import KeyScope
@@ -224,6 +224,8 @@ async def create_video(
             input_video=input_video,
             generate_audio=request.generate_audio,
             created_at=started,
+            # Whether an organization's own credential ran this job, so its output keeps that rule for good.
+            on_tenant_credential=outcome.resolved.on_organization_key,
         )
     except DATABASE_ERRORS as exc:
         raise database_error("Recording the video job", exc) from exc
@@ -311,11 +313,12 @@ async def _retrieve(
     config: GatewayConfig,
     jobs: VideoJobService,
     budgets: BudgetService,
-) -> tuple[VideoJobRecord, VideoJob, LLMProvider, dict[str, Any]]:
+) -> tuple[VideoJobRecord, VideoJob, LLMProvider, dict[str, Any], bool]:
     """The job as its record remembers it, else as the provider reports it, for a caller allowed to see it.
 
     A completed job is billed once. Also gives the implementation and
-    credentials a further call on the job dispatches with.
+    credentials a further call on the job dispatches with, and whether that
+    credential is an organization's own.
     """
     api_key, is_master_key = auth_result
     found = await jobs.find(video_id)
@@ -338,6 +341,7 @@ async def _retrieve(
         country_gate=await country_gate_for(config, raw_request, db, organization_id, api_key=api_key),
         workspace_id=workspace_id,
     )
+    on_organization_key = serves_on_organization_key(config, record.provider, provider, workspace_id=workspace_id)
     # The provider call can outlast a completion, and the billing after it
     # opens its own transaction, so the connection goes back to the pool here.
     await release_session(db)
@@ -390,7 +394,7 @@ async def _retrieve(
             organization_id=organization_id,
             deployment_charge=deployment_charge,
         )
-    return record, job, provider, kwargs
+    return record, job, provider, kwargs, on_organization_key
 
 
 @router.get("/{video_id}", response_model=VideoJobResponse, openapi_extra=key_scope(KeyScope.INFERENCE_RUN))
@@ -412,7 +416,7 @@ async def retrieve_video(
     started in its workspace, and a service key also those it started for its
     owner's end users; the master key reads any job.
     """
-    record, job, _, _ = await _retrieve(
+    record, job, _, _, _ = await _retrieve(
         video_id, raw_request=raw_request, auth_result=auth_result, db=db, config=config, jobs=jobs, budgets=budgets
     )
     return job_response(job, provider=record.provider)
@@ -451,7 +455,7 @@ async def retrieve_video_content(
     read. A completion with no downloadable output is a 409 whether the provider
     still holds the job or has forgotten it: Otari keeps no video bytes of its own.
     """
-    record, job, provider, kwargs = await _retrieve(
+    record, job, provider, kwargs, on_organization_key = await _retrieve(
         video_id, raw_request=raw_request, auth_result=auth_result, db=db, config=config, jobs=jobs, budgets=budgets
     )
     if job.status != "completed":
@@ -472,8 +476,11 @@ async def retrieve_video_content(
         )
     output = job.outputs[0]
     provider_name = record.provider  # read before a write that can expire the record
-    operator_instance = _operator_instance(config, record, provider)
-    private_hosts = config.provider_allow_private_hosts and not reaches_organization_key(config, record.provider)
+    # A job records whether an organization's credential ran it, and that outlives a later key change. One started
+    # before that was recorded decides from the provider alone, as every job did then.
+    on_tenant_credential = on_organization_key if record.on_tenant_credential is None else record.on_tenant_credential
+    private_hosts = config.provider_allow_private_hosts and not on_tenant_credential
+    operator_instance = provider is LLMProvider.GEMINI and not on_tenant_credential
     try:
         content = await jobs.download_output(
             output, provider, kwargs, allow_private_hosts=private_hosts, operator_instance=operator_instance
@@ -493,16 +500,6 @@ async def retrieve_video_content(
             logger.error("Video download failed for %s (%s)", provider_name, type(retry_exc).__name__)
             raise provider_call_failure(retry_exc) from retry_exc
     return Response(content=content, media_type=output.mime_type)
-
-
-def _operator_instance(config: GatewayConfig, record: VideoJobRecord, provider: LLMProvider) -> bool:
-    """Whether the job's provider is Gemini as the deployment configured it, rather than a tenant's.
-
-    Such an instance downloads its output through its own endpoint, whatever
-    ``api_base`` its proxy names, where a tenant's downloads only from Google's
-    host. Nothing else in the download treats the two differently.
-    """
-    return record.provider in config.providers and provider is LLMProvider.GEMINI
 
 
 async def _fresh_output(

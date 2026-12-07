@@ -40,6 +40,7 @@ class VideoJobRepository(BaseRepository[VideoJobRecord, Never, Never]):
         input_video: bool | None,
         generate_audio: bool | None,
         created_at: datetime,
+        on_tenant_credential: bool | None = None,
     ) -> VideoJobRecord:
         """Stage the record of a job the provider accepted."""
         record = VideoJobRecord(
@@ -56,6 +57,7 @@ class VideoJobRepository(BaseRepository[VideoJobRecord, Never, Never]):
             input_video=input_video,
             generate_audio=generate_audio,
             created_at=created_at,
+            on_tenant_credential=on_tenant_credential,
         )
         self.db.add(record)
         await self.db.flush()

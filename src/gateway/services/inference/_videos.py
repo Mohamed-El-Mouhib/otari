@@ -164,10 +164,13 @@ class VideoJobService:
         input_video: bool | None,
         generate_audio: bool | None,
         created_at: datetime,
+        on_tenant_credential: bool = False,
     ) -> None:
         """Keep the record of a job the provider accepted, with what its price's rules may ask.
 
         ``created_at`` is when the request started, the time the job is billed at.
+        ``on_tenant_credential`` says the job ran on an organization's key, or on
+        an endpoint it named, which its output is read under from then on.
 
         A write that fails is tried once more. One that fails again is logged
         with the job's id, so an operator can reconcile the job upstream, and
@@ -191,6 +194,7 @@ class VideoJobService:
                         input_video=input_video,
                         generate_audio=generate_audio,
                         created_at=created_at,
+                        on_tenant_credential=on_tenant_credential,
                     )
             except DATABASE_ERRORS as exc:
                 if attempt == 2:
