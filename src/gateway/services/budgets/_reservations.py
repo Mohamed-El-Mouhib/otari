@@ -370,6 +370,70 @@ def _normalize_strategy(strategy: str | None) -> str:
     return normalized
 
 
+@dataclass(frozen=True)
+class MissingUsageSettlement:
+    """How to bill a successful response whose provider reported no usage, per ``stream_missing_usage_policy``."""
+
+    # The model's charge. ``None`` leaves the row what it has, which for a token-priced model is nothing.
+    cost_override: Decimal | None
+    # What the row records as its failure, when the policy treats the answer as an error.
+    error: str | None
+    allow_free: bool
+
+
+@dataclass(frozen=True)
+class RequestSize:
+    """The request's own size, which an estimate is priced from whatever budget it holds against."""
+
+    prompt_chars: int
+    max_output_tokens: int | None
+    default_output_tokens: int
+
+
+def missing_usage_settlement(
+    policy: str,
+    *,
+    pricing: ModelPricing | None,
+    size: RequestSize | None,
+    cache_write_ttl: Literal["5m", "1h"] | None = None,
+    facts: PriceFacts = NO_FACTS,
+) -> MissingUsageSettlement:
+    """How to bill a successful response whose provider reported no usage, per ``stream_missing_usage_policy``.
+
+    ``estimate`` and ``fail`` both charge what the request is estimated to have cost, since an answer that
+    certainly used tokens must not settle at zero; ``fail`` also records the request as errored.
+    ``allow_free`` charges the model nothing. A model priced per request is billed by the request, not by
+    the usage it reports, and a caller settles it as an ordinary success rather than asking this.
+
+    The amount comes from ``size`` and ``pricing``, never from a budget hold: a user with no per-user
+    budget, only scoped budgets, a budget-exempt key, or a deployment that disables ``budget_strategy``
+    holds nothing, and the hold is zero there for every request whatever it will cost. A request whose
+    size or rate is unknown settles at nothing, and a rate no completion meter reads holds nothing.
+
+    Streamed and non-streamed answers share this, so a policy cannot mean one thing on a stream and
+    another on a whole response.
+    """
+    if policy == "allow_free":
+        return MissingUsageSettlement(cost_override=None, error=None, allow_free=True)
+    estimated = (
+        estimate_cost(
+            pricing,
+            prompt_chars=size.prompt_chars,
+            max_output_tokens=size.max_output_tokens,
+            default_output_tokens=size.default_output_tokens,
+            cache_write_ttl=cache_write_ttl,
+            facts=facts,
+        )
+        if size is not None
+        else None
+    )
+    return MissingUsageSettlement(
+        cost_override=estimated,
+        error="completed without usage data" if policy == "fail" else None,
+        allow_free=False,
+    )
+
+
 @dataclass
 class ReservationHandle:
     """Tracks a budget reservation so it can be reconciled or released.
@@ -633,9 +697,9 @@ def estimate_cost(
     output_tokens = max_output_tokens if max_output_tokens is not None else default_output_tokens
     output_tokens = max(output_tokens, 0)
     # Stays ``Decimal``: the estimate is an upper bound reconciled against an
-    # exact settlement and so *could* be narrowed here, but on the
-    # stream-without-usage path it is what ``log_usage`` settles the row at
-    # (``cost_override=reservation.estimate``), which makes it accounting after
+    # exact settlement and so *could* be narrowed here, but on an answer the
+    # provider returned without usage it is what the row settles at
+    # (:func:`missing_usage_settlement`), which makes it accounting after
     # all. Keeping it exact also means the amount released is the amount held
     # (mozilla-ai/otari#691).
     return estimate_metered_cost(

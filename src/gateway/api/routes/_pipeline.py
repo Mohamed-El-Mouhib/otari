@@ -235,6 +235,7 @@ from gateway.services.budgets import (
     ZERO,
     BudgetScopeRequest,
     EstimateInputs,
+    MissingUsageSettlement,
     PricingLookup,
     ReservationHandle,
     end_user_fields,
@@ -2061,6 +2062,44 @@ def _request_price_of(db: AsyncSession, prices: RequestPrices) -> PricingLookup:
         return resolved.pricing if resolved is not None else None
 
     return price_of
+
+
+def _price_of_payer(db: AsyncSession, prices: RequestPrices, *, deployment_paid: bool) -> PricingLookup:
+    """The request's rate for a model at the payer it was admitted on, as settlement resolves it."""
+
+    async def price_of(instance: str, model: str) -> ModelPricing | None:
+        resolved = await prices.resolve(db, instance, model, deployment_paid=deployment_paid)
+        return resolved.pricing if resolved is not None else None
+
+    return price_of
+
+
+async def _missing_usage_settlement(
+    *,
+    uow: UnitOfWork,
+    db: AsyncSession,
+    config: GatewayConfig,
+    provider: Any,
+    model: str,
+    estimate_inputs: EstimateInputs | None,
+    prices: RequestPrices | None,
+    organization_id: uuid.UUID | None,
+    deployment_paid: bool,
+) -> MissingUsageSettlement:
+    """How a successful answer the provider returned without usage settles, at the rate the candidate serves at.
+
+    The amount is the request's own estimate rather than anything it held: a user with no per-user budget,
+    only scoped ceilings, an exempt key, or a deployment that disables its budget strategy holds nothing,
+    and that zero is not what the request cost.
+    """
+    request_prices = prices if prices is not None else get_request_prices(db, organization_id)
+    return await get_budget_service(uow, db).missing_usage_settlement(
+        config.stream_missing_usage_policy,
+        instance=provider,
+        model=model,
+        estimate_inputs=estimate_inputs,
+        price_of=_price_of_payer(db, request_prices, deployment_paid=deployment_paid),
+    )
 
 
 async def top_up_reservation_for_attempt(ctx: RequestContext, attempt: Attempt) -> None:
@@ -5674,52 +5713,62 @@ async def _log_failure_and_refund(
     *without* writing spend, which would leave the cost visible on the row and
     absent from ``users.spend``. ``usage`` is settled the same way: the tokens
     of the tool-loop rounds the provider answered before the failure.
+
+    A row that cannot be written leaves nothing to settle, so the hold is refunded
+    rather than left for the sweeper, whether the failure is the row's own or one
+    raised on the way out.
     """
     if ctx.rate_limit_grant is not None:
         await ctx.rate_limit_grant.settle(_settled_tokens(usage))
-    logged = await record_usage(
-        request_facts=ctx.price_facts,
-        db=ctx.db,
-        log_writer=ctx.log_writer,
-        api_key_id=ctx.api_key_id,
-        model=model,
-        provider=provider,
-        endpoint=adapter.endpoint,
-        user_id=ctx.user_id,
-        usage_override=usage,
-        error=error,
-        status_code=status_code,
-        latency_ms=_elapsed_ms(ctx.started_at),
-        dispatch_ms=_dispatch_ms(ctx),
-        counts_toward_budget=_handle_counts_toward_budget(ctx.reservation),
-        attribution=attribution,
-        tool_tally=tool_tally,
-        workspace_id=ctx.workspace_id,
-        request_id=ctx.request_id,
-        tags=ctx.tags,
-        source_label=ctx.source_label,
-        requested_model=ctx.requested_model,
-        safety_identifier=ctx.upstream_user,
-        prices=ctx.prices,
-        deployment_paid=ctx.deployment_charge is not None,
-    )
-    if ctx.reservation is not None:
-        if cost := logged.cost:
-            await charge_deployment_paid(
-                ctx.deployment_charge,
-                ctx.db,
-                logged.deployment_paid_cost,
-                tools=logged.deployment_paid_tools,
-                provider=provider,
-                model=model,
-                expects_cost=False,
-                tool_funding=ctx.tool_funding,
-            )
-            await reconcile_reservation(ctx.db, ctx.reservation, cost, actual_tokens=_settled_tokens(usage))
-        elif tokens := _settled_tokens(usage):
-            # A free model's answered rounds still count against a token ceiling, as a stream's do.
-            await reconcile_reservation(ctx.db, ctx.reservation, Decimal(0), actual_tokens=tokens)
-        else:
+    settled = False
+    try:
+        logged = await record_usage(
+            request_facts=ctx.price_facts,
+            db=ctx.db,
+            log_writer=ctx.log_writer,
+            api_key_id=ctx.api_key_id,
+            model=model,
+            provider=provider,
+            endpoint=adapter.endpoint,
+            user_id=ctx.user_id,
+            usage_override=usage,
+            error=error,
+            status_code=status_code,
+            latency_ms=_elapsed_ms(ctx.started_at),
+            dispatch_ms=_dispatch_ms(ctx),
+            counts_toward_budget=_handle_counts_toward_budget(ctx.reservation),
+            attribution=attribution,
+            tool_tally=tool_tally,
+            workspace_id=ctx.workspace_id,
+            request_id=ctx.request_id,
+            tags=ctx.tags,
+            source_label=ctx.source_label,
+            requested_model=ctx.requested_model,
+            safety_identifier=ctx.upstream_user,
+            prices=ctx.prices,
+            deployment_paid=ctx.deployment_charge is not None,
+        )
+        if ctx.reservation is not None:
+            if cost := logged.cost:
+                await charge_deployment_paid(
+                    ctx.deployment_charge,
+                    ctx.db,
+                    logged.deployment_paid_cost,
+                    tools=logged.deployment_paid_tools,
+                    provider=provider,
+                    model=model,
+                    expects_cost=False,
+                    tool_funding=ctx.tool_funding,
+                )
+                await reconcile_reservation(ctx.db, ctx.reservation, cost, actual_tokens=_settled_tokens(usage))
+            elif tokens := _settled_tokens(usage):
+                # A free model's answered rounds still count against a token ceiling, as a stream's do.
+                await reconcile_reservation(ctx.db, ctx.reservation, Decimal(0), actual_tokens=tokens)
+            else:
+                await refund_reservation(ctx.db, ctx.reservation)
+            settled = True
+    finally:
+        if not settled and ctx.reservation is not None:
             await refund_reservation(ctx.db, ctx.reservation)
 
 
@@ -6186,6 +6235,7 @@ def build_streaming_response(
     attribution: RoutingAttribution | None = None,
     tool_tally: ToolUsageTally | None = None,
     workspace_id: uuid.UUID | None = None,
+    organization_id: uuid.UUID | None = None,
     extra_headers: dict[str, str] | None = None,
     rate_limit_grant: RateLimitGrant | None = None,
     tags: dict[str, str] | None = None,
@@ -6197,6 +6247,8 @@ def build_streaming_response(
     safety_identifier: str | None = None,
     automatic_observation: AutomaticObservation | None = None,
     prompt_chars: int | None = None,
+    estimate_inputs: EstimateInputs | None = None,
+    uow: UnitOfWork | None = None,
     price_facts: PriceFacts = NO_FACTS,
     requested_model: str | None = None,
     terminal_prefix: TerminalPrefix | None = None,
@@ -6235,6 +6287,10 @@ def build_streaming_response(
     every row a callback writes ``deployment_paid``. ``tool_funding`` charges the
     gateway tool calls the deployment's account ran when the model call was not
     deployment-paid (see :func:`charge_deployment_paid`).
+
+    ``estimate_inputs`` is the request's size as admission priced it, which a
+    stream the provider ended without usage settles at (see
+    :func:`_missing_usage_settlement`).
     """
     deployment_paid = deployment_charge is not None
 
@@ -6366,8 +6422,22 @@ def build_streaming_response(
             await _charge(logged, expects_cost=True)
             await reconcile_reservation(db, reservation, logged.cost or Decimal(0), actual_tokens=0)
             return
-        policy = config.stream_missing_usage_policy
-        if policy == "allow_free":
+        settlement = (
+            await _missing_usage_settlement(
+                uow=uow,
+                db=db,
+                config=config,
+                provider=provider,
+                model=model,
+                estimate_inputs=estimate_inputs,
+                prices=prices,
+                organization_id=organization_id,
+                deployment_paid=deployment_paid,
+            )
+            if uow is not None
+            else MissingUsageSettlement(cost_override=None, error=None, allow_free=False)
+        )
+        if settlement.allow_free:
             logged = await record_usage(
                 request_facts=price_facts,
                 result_tier=streamed_tier,
@@ -6400,10 +6470,12 @@ def build_streaming_response(
             else:
                 await refund_reservation(db, reservation)
             return
-        # 'estimate' and 'fail' both charge the up-front estimate; 'fail' also
-        # records the request as errored. status_code stays NULL: the stream
-        # itself completed (the caller got a 200), so no HTTP status classifies
-        # this, and stamping one would fake a rejection that never happened.
+        # 'estimate' and 'fail' both charge what the request is estimated to have
+        # cost; 'fail' also records the request as errored. status_code stays NULL:
+        # the stream itself completed (the caller got a 200), so no HTTP status
+        # classifies this, and stamping one would fake a rejection that never
+        # happened. A non-streamed answer without usage settles the same way, from
+        # the same helper (``missing_usage_settlement``).
         try:
             logged = await record_usage(
                 request_facts=price_facts,
@@ -6415,8 +6487,8 @@ def build_streaming_response(
                 provider=provider,
                 endpoint=adapter.endpoint,
                 user_id=user_id,
-                error="stream completed without usage data" if policy == "fail" else None,
-                cost_override=reservation.estimate,
+                error=settlement.error,
+                cost_override=settlement.cost_override,
                 latency_ms=_elapsed_ms(started_at),
                 ttft_ms=_ttft_ms(started_at, first_chunk_at),
                 dispatch_ms=dispatch_ms(),
@@ -6437,16 +6509,16 @@ def build_streaming_response(
             # for the sweeper.
             await refund_reservation(db, reservation)
             raise
-        # The estimate covers the unreported tokens; record_usage adds any tool cost on
-        # top of it, so reconcile against the row's total rather than the estimate.
-        # The token axis settles at its estimate for the same reason: the provider
-        # reported no count, and the alternative records zero tokens for a request
-        # that certainly used some.
+        # The row cost the model's estimate plus any tool cost record_usage adds on
+        # top, so reconcile the model-alone amount and let the tool work bill
+        # itself: the hold grew by both and the row records both. The token axis
+        # settles at the estimate too, since the provider reported no count and
+        # zero is certainly not what this used.
         await _charge(logged, expects_cost=False)
         await reconcile_reservation(
             db,
             reservation,
-            logged.cost or reservation.estimate,
+            reservation.estimate if logged.cost is None else logged.cost - (logged.tool_cost or Decimal(0)),
             actual_tokens=reservation.token_estimate,
         )
 
@@ -7140,6 +7212,7 @@ async def run_single_attempt_stream(
         started_at=ctx.started_at,
         dispatch_ms=lambda: _dispatch_ms(ctx),
         workspace_id=ctx.workspace_id,
+        organization_id=ctx.organization_id,
         request_id=ctx.request_id,
         display_model=display_model,
         attribution=stream_attribution,
@@ -7158,6 +7231,8 @@ async def run_single_attempt_stream(
         prompt_chars=None
         if served_tools.use_tool_loop or ctx.estimate_inputs is None
         else ctx.estimate_inputs.prompt_chars,
+        estimate_inputs=ctx.estimate_inputs,
+        uow=ctx.uow,
     )
 
 
@@ -7441,7 +7516,10 @@ async def run_non_stream(
     Success applies the rate-limit headers to ``response``, writes the usage
     log (per the adapter's no-usage policy), and reconciles the reservation
     against actual cost; every failure path refunds the reservation before
-    mapping the error to the format's wire envelope.
+    mapping the error to the format's wire envelope. An answer the provider
+    returned without usage data settles per ``stream_missing_usage_policy``
+    (:func:`gateway.services.budgets.missing_usage_settlement`), as a stream without
+    usage does.
 
     ``display_model`` (a configured alias) relabels the result's ``model`` field
     before returning, so the body names the alias rather than its target; billing
@@ -7568,6 +7646,38 @@ async def run_non_stream(
         if ctx.rate_limit_grant is not None:
             await ctx.rate_limit_grant.settle(_settled_tokens(usage_data))
         logged = LoggedUsage(None, None)
+        # A model priced per request owes for the call whatever it reported, so
+        # an answer without usage settles as an ordinary success.
+        per_request = await bills_per_request(
+            ctx.db,
+            provider=provider,
+            model=model,
+            api_key_id=ctx.api_key_id,
+            workspace_id=ctx.workspace_id,
+            prices=ctx.prices,
+            deployment_paid=ctx.deployment_charge is not None,
+        )
+        # An answer the provider returned without usage data settles per
+        # ``stream_missing_usage_policy``, exactly as a stream without usage does.
+        # ``None`` where the row keeps what it has: an answer with usage, or a
+        # refusal of one.
+        missing_usage = (
+            await _missing_usage_settlement(
+                uow=ctx.uow,
+                db=ctx.db,
+                config=ctx.config,
+                provider=provider,
+                model=model,
+                estimate_inputs=ctx.estimate_inputs,
+                prices=ctx.prices,
+                organization_id=ctx.organization_id,
+                deployment_paid=ctx.deployment_charge is not None,
+            )
+            if usage_data is None and refused is None and ctx.reservation is not None and not per_request
+            else None
+        )
+        error = UpstreamFailure(refused).logged_message if refused is not None else None
+        status_code = refused.status_code if refused is not None else None
         # A request whose provider reported no usage still owes for the tool
         # calls it ran, so a non-empty tally forces the row that
         # ``log_success_without_usage = False`` would otherwise suppress.
@@ -7576,16 +7686,8 @@ async def run_non_stream(
             or refused is not None
             or adapter.log_success_without_usage
             or not tool_ctx.tally.is_empty()
-            # A model priced per request owes for the call whatever it reported.
-            or await bills_per_request(
-                ctx.db,
-                provider=provider,
-                model=model,
-                api_key_id=ctx.api_key_id,
-                workspace_id=ctx.workspace_id,
-                prices=ctx.prices,
-                deployment_paid=ctx.deployment_charge is not None,
-            )
+            or per_request
+            or missing_usage is not None
         ):
             logged = await record_usage(
                 request_facts=ctx.price_facts,
@@ -7599,9 +7701,12 @@ async def run_non_stream(
                 endpoint=adapter.endpoint,
                 user_id=ctx.user_id,
                 usage_override=usage_data,
-                error=UpstreamFailure(refused).logged_message if refused is not None else None,
-                status_code=refused.status_code if refused is not None else None,
+                # ``fail`` bills the estimate under a row that names no failure of
+                # the caller's, as a stream's row does.
+                error=missing_usage.error if missing_usage is not None else error,
+                status_code=status_code,
                 answered=refused is not None,
+                cost_override=missing_usage.cost_override if missing_usage is not None else None,
                 latency_ms=_elapsed_ms(ctx.started_at),
                 dispatch_ms=_dispatch_ms(ctx),
                 requested_model=ctx.requested_model,
@@ -7617,6 +7722,24 @@ async def run_non_stream(
                 deployment_paid=ctx.deployment_charge is not None,
             )
         if ctx.reservation is not None:
+            if missing_usage is None:
+                settled_cost, settled_tokens = logged.cost or Decimal(0), _settled_tokens(usage_data)
+            elif missing_usage.allow_free:
+                # "Free" is about the tokens the provider never reported, not about
+                # tool calls the gateway definitely ran and owes for.
+                settled_cost, settled_tokens = logged.cost or Decimal(0), 0
+            else:
+                # The row carries the model's estimate and any tool cost on top, so
+                # the model alone's amount is what settles the hold: the tool work
+                # bills itself, and reconciling the row's whole cost would count it
+                # twice. A row with no cost at all was priced at nothing, and that is
+                # what it settles at rather than an estimate the rate could not price.
+                # The token axis settles at its estimate for the same reason: the
+                # provider reported no count, and zero is certainly not what this used.
+                settled_cost, settled_tokens = (
+                    (logged.cost or Decimal(0)) - (logged.tool_cost or Decimal(0)),
+                    ctx.reservation.token_estimate,
+                )
             await charge_deployment_paid(
                 ctx.deployment_charge,
                 ctx.db,
@@ -7624,12 +7747,13 @@ async def run_non_stream(
                 tools=logged.deployment_paid_tools,
                 provider=provider,
                 model=model,
-                expects_cost=True,
+                expects_cost=missing_usage is None,
                 tool_funding=ctx.tool_funding,
             )
-            await reconcile_reservation(
-                ctx.db, ctx.reservation, logged.cost or Decimal(0), actual_tokens=_settled_tokens(usage_data)
-            )
+            if missing_usage is not None and missing_usage.allow_free and not settled_cost:
+                await refund_reservation(ctx.db, ctx.reservation)
+            else:
+                await reconcile_reservation(ctx.db, ctx.reservation, settled_cost, actual_tokens=settled_tokens)
         if refused is not None:
             raise refused
         _attach_settled_cost(adapter, result, logged)
