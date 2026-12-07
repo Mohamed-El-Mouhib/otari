@@ -36,6 +36,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Generic, Protocol, TypeVar
 
+import anyio
+import anyio.lowlevel
 from any_llm import LLMProvider
 from any_llm.exceptions import AnyLLMError, MissingApiKeyError, UnsupportedProviderError
 from fastapi import Depends, HTTPException, Request, Response, status
@@ -96,6 +98,7 @@ from gateway.ports.billing_port import FUNDS_CHECK_UNAVAILABLE_DETAIL, NO_TOOLS,
 from gateway.ports.model_provider_port import HostedAccessDeniedError, ModelProviderPort
 from gateway.rate_limit import check_rate_limit, rate_limit_headers
 from gateway.schemas.inference import DecisionRequest, DecisionResponse
+from gateway.services._run_to_completion import run_to_completion
 from gateway.services.api_keys import (
     API_KEY_NO_USER_DETAIL,
     API_KEY_VALIDATION_FAILED_DETAIL,
@@ -1060,67 +1063,20 @@ async def run_passthrough(
         require_declared_credential(config, resolved.instance, resolved.provider, resolved.kwargs)
         result = await call_provider(resolved)
         served = True
-
-        reported = billing.report(result)
-        usage_log = _usage_row(
-            "success",
-            prompt_tokens=reported.input_tokens,
-            completion_tokens=reported.output_tokens,
-            total_tokens=reported.total_tokens,
-        )
-
-        charge = price_usage(
-            pricing,
-            tokens=_billable_tokens(reported),
-            units=reported.units,
-            quantities=reported.quantities,
-            slot=billing.slot,
-            facts=replace(price_facts, at=request_started(usage_log)),
-        )
-        cost = charge.cost if charge is not None else None
-        if charge is not None:
-            usage_log.cost = charge.cost
-            usage_log.calculated_at = usage_log.timestamp
-            if found_pricing is not None:
-                usage_log.pricing_source, usage_log.pricing_reference, usage_log.pricing_effective_at = (
-                    pricing_provenance(found_pricing)
-                )
-            if charge.meters:
-                usage_log.billing_meters, usage_log.pricing_breakdown = dict(charge.meters), charge.lines
-
-        if deployment_charge is not None:
-            await deployment_charge.settle(
-                cost,
-                tools=NO_TOOLS,
-                model=resolved.model,
-                description=f"{resolved.instance}:{resolved.model}",
-                expects_cost=not billing.bills_on_completion,
-                savepoint=db.begin_nested,
-            )
-        record_attempt(
-            resolved.instance,
-            resolved.model,
-            failed=False,
-            status_code=None,
-            fallback=False,
-            latency_ms=usage_log.latency_ms,
-            ttft_ms=None,
-            completion_tokens=usage_log.completion_tokens,
-        )
-        await log_writer.put(usage_log)
-        # The measured total, so a token ceiling counts this endpoint's traffic.
-        # These paths hold no token estimate at admission (the estimate callback is
-        # priced in dollars), so a token cap refuses them once it is exhausted
-        # rather than reserving headroom for each one.
-        await reconcile_reservation(
-            db,
-            reservation,
-            cost if cost is not None else 0.0,
-            actual_tokens=max(reported.total_tokens or 0, 0),
-        )
-
     except (HTTPException, TenancyError):
         await refund_reservation(db, reservation)
+        raise
+    except asyncio.CancelledError:
+        # A client that hung up during the provider call was never served, so its hold goes back
+        # here; ``CancelledError`` is a ``BaseException`` and never reaches the handler below.
+        try:
+            await run_to_completion(refund_reservation(db, reservation))
+        except asyncio.CancelledError:
+            # Refunding is shielded from this cancellation, so one raised from it is the
+            # disconnect arriving again, not a failure of the refund.
+            pass
+        except Exception as refund_error:
+            await _record_held_estimate(db, reservation, because=f"the refund failed ({refund_error})")
         raise
     except Exception as e:
         if hosted_instance is not None:
@@ -1182,6 +1138,105 @@ async def run_passthrough(
             headers=with_retry_hint(e, status.HTTP_502_BAD_GATEWAY, None),
         ) from e
 
+    reported = billing.report(result)
+    usage_log = _usage_row(
+        "success",
+        prompt_tokens=reported.input_tokens,
+        completion_tokens=reported.output_tokens,
+        total_tokens=reported.total_tokens,
+    )
+
+    try:
+        charge = price_usage(
+            pricing,
+            tokens=_billable_tokens(reported),
+            units=reported.units,
+            quantities=reported.quantities,
+            slot=billing.slot,
+            facts=replace(price_facts, at=request_started(usage_log)),
+        )
+    except Exception as pricing_error:
+        # The answer is served whatever the rate does with it, so the request still settles,
+        # at the estimate it held, before pricing's error reaches the caller.
+        await _record_held_estimate(db, reservation, because=str(pricing_error))
+        raise
+    cost = charge.cost if charge is not None else None
+    if charge is not None:
+        usage_log.cost = charge.cost
+        usage_log.calculated_at = usage_log.timestamp
+        if found_pricing is not None:
+            usage_log.pricing_source, usage_log.pricing_reference, usage_log.pricing_effective_at = pricing_provenance(
+                found_pricing
+            )
+        if charge.meters:
+            usage_log.billing_meters, usage_log.pricing_breakdown = dict(charge.meters), charge.lines
+
+    record_attempt(
+        resolved.instance,
+        resolved.model,
+        failed=False,
+        status_code=None,
+        fallback=False,
+        latency_ms=usage_log.latency_ms,
+        ttft_ms=None,
+        completion_tokens=usage_log.completion_tokens,
+    )
+
+    # The provider was paid for this one, so the request settles at what its result priced and
+    # never refunds a hold the provider's bill kept. A client that hangs up cancels the request
+    # mid-settlement, so every step from here runs to its end through that cancellation: the
+    # session closes when this returns, and whatever is still unwritten would go with it. A
+    # settlement that fails outright records the estimate the request held instead.
+    dropped: asyncio.CancelledError | None = None
+    settlement_failure: Exception | None = None
+
+    async def settle_step(work: Awaitable[None]) -> None:
+        """Run one step to its end, remembering the first cancellation and never the later ones."""
+        nonlocal dropped
+        try:
+            await run_to_completion(work)
+        except asyncio.CancelledError as exc:
+            if dropped is None:
+                dropped = exc
+
+    charge_to_settle = deployment_charge
+
+    async def settle_deployment_charge() -> None:
+        # Ahead of the reconcile, whose commit is what lands the charge.
+        assert charge_to_settle is not None
+        await charge_to_settle.settle(
+            cost,
+            tools=NO_TOOLS,
+            model=resolved.model,
+            description=f"{resolved.instance}:{resolved.model}",
+            expects_cost=not billing.bills_on_completion,
+            savepoint=db.begin_nested,
+        )
+
+    async def settle() -> None:
+        if deployment_charge is not None:
+            await settle_step(settle_deployment_charge())
+        await settle_step(_settle_served(db, log_writer, reservation, usage_log, reported))
+
+    try:
+        await settle()
+    except asyncio.CancelledError:
+        # The first cancellation was remembered by the step it landed in; the ones after it
+        # are swallowed there rather than raised, so there is nothing left to do with this one.
+        pass
+    except Exception as settlement_error:
+        # The settlement raised before it wrote, so it is not interrupted halfway: the spend is
+        # recorded at the estimate held, and the failure is raised once the request is done.
+        settlement_failure = settlement_error
+        await _record_held_estimate(db, reservation, because=f"settlement failed ({settlement_error})")
+    if dropped is not None:
+        raise dropped
+    if settlement_failure is not None:
+        raise settlement_failure
+    # A cancellation that arrived while the settlement was shielded is redelivered here, so a
+    # dropped request still reports the drop rather than answering into it.
+    await anyio.lowlevel.checkpoint()
+
     headers = rate_limit_headers(rate_limit_info) if rate_limit_info else {}
     if end_user_budget_id is not None:
         headers[END_USER_BUDGET_HEADER] = end_user_budget_id
@@ -1226,6 +1281,76 @@ def _billable_tokens(reported: ReportedUsage) -> BillableUsage | None:
         output_tokens=reported.output_tokens or 0,
         cache_tokens_included=True,
     )
+
+
+async def _settle_served(
+    db: AsyncSession,
+    log_writer: LogWriter,
+    reservation: ReservationHandle,
+    usage_log: UsageLog,
+    reported: ReportedUsage,
+) -> None:
+    """Write a served request's usage row and settle its reservation, at the cost it recorded.
+
+    The measured total is what a token ceiling counts, so this endpoint's traffic
+    reaches one: these paths hold no token estimate at admission (the estimate
+    callback is priced in dollars), so a token cap refuses them once it is
+    exhausted rather than reserving headroom for each one.
+    """
+    cost = usage_log.cost if usage_log.cost is not None else 0.0
+    tokens = max(reported.total_tokens or 0, 0)
+    # The row goes in first, so a settle that fails somewhere further on still leaves the
+    # spend visible in the activity log rather than only in the budget it consumed. A
+    # disconnect that lands mid-write is the same failure here: the request was served, so
+    # the settle below still runs.
+    try:
+        await log_writer.put(usage_log)
+    except (Exception, asyncio.CancelledError):
+        logger.warning(
+            "Could not write the usage row for reservation %s; settling it anyway", reservation.reservation_id
+        )
+    try:
+        await reconcile_reservation(db, reservation, cost, actual_tokens=tokens)
+    except Exception as exc:
+        # A settle that recorded no spend leaves the hold for the sweep while the usage row
+        # says the request ran, so the spend is recorded at what could be priced.
+        await _record_held_estimate(db, reservation, because=describe_database_error(exc))
+
+
+async def _record_held_estimate(db: AsyncSession, reservation: ReservationHandle, *, because: str) -> None:
+    """Settle ``reservation`` at the estimate it held, for a served request whose real cost could not be recorded.
+
+    ``because`` names why the real cost was not recorded. The session is rolled back first: a
+    failed statement leaves it unusable until it is, so without this the write below would
+    raise rather than settle anything. The rollback discards nothing owed, because every
+    earlier read and every hold this request placed already committed.
+    """
+    try:
+        await db.rollback()
+    except Exception as rollback_error:
+        logger.warning(
+            "Could not roll back before recording the held estimate for reservation %s: %s",
+            reservation.reservation_id,
+            describe_database_error(rollback_error),
+        )
+    logger.error(
+        "Settling reservation %s after a served request failed (%s); recording the held estimate instead",
+        reservation.reservation_id,
+        because,
+    )
+    try:
+        await run_to_completion(reconcile_reservation(db, reservation, reservation.estimate))
+    except asyncio.CancelledError:
+        logger.error(
+            "Recording the held estimate for reservation %s was cancelled; its hold waits for the sweep",
+            reservation.reservation_id,
+        )
+    except Exception as retry:
+        logger.error(
+            "Could not record the held estimate for reservation %s either (%s); its hold waits for the sweep",
+            reservation.reservation_id,
+            describe_database_error(retry),
+        )
 
 
 # An answer is a handful of tokens (one label, or a number), so the reservation
