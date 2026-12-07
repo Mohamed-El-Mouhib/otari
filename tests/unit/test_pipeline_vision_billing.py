@@ -7,7 +7,9 @@ even when the top-up rejects with 402, while the main reservation is still
 refunded.
 """
 
+import asyncio
 import uuid
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,9 +25,11 @@ from gateway.api.routes import chat
 from gateway.container import build_container
 from gateway.core.config import API_ROOT, GatewayConfig
 from gateway.core.unit_of_work import UnitOfWork
+from gateway.exceptions.files_exceptions import ProviderAttachmentRefusedError
 from gateway.ports.model_provider_port import ModelProviderPort
 from gateway.services import pricing_service
 from gateway.services.budgets import ReservationHandle, estimate_tokens
+from gateway.services.content_normalizer import attach_vision_usage
 from gateway.services.tools import WorkspaceCodeExecutionPolicies
 from gateway.types.key_scope import KeyScopeSet
 from gateway.types.normalization_target import NormalizationTarget
@@ -119,7 +123,10 @@ async def _normalize_with_vision(target: NormalizationTarget) -> tuple[int, Comp
     return 5000, _VISION_USAGE
 
 
-async def _resolve(config: GatewayConfig) -> pipeline.RequestContext:
+Normalizer = Callable[[NormalizationTarget], Awaitable[tuple[int, CompletionUsage | None]]]
+
+
+async def _resolve(config: GatewayConfig, normalize: Normalizer = _normalize_with_vision) -> pipeline.RequestContext:
     app = SimpleNamespace(
         state=SimpleNamespace(
             container=build_container(config=GatewayConfig()), unavailable_model_reporter=reporter_with_null_listener()
@@ -150,7 +157,7 @@ async def _resolve(config: GatewayConfig) -> pipeline.RequestContext:
         user_forbidden_detail="forbidden",
         code_execution_policies=cast(WorkspaceCodeExecutionPolicies, object()),
         model_provider=cast(ModelProviderPort, object()),
-        normalize_messages=_normalize_with_vision,
+        normalize_messages=normalize,
         declared=pipeline.DeclaredTools(
             guardrails=None,
             guardrail_targets=tuple,
@@ -249,3 +256,113 @@ async def test_reservation_uses_the_resolved_provider_for_pricing(monkeypatch: p
     # and bill to the key that authenticated the request.
     assert scope.provider_instance == "openai"
     assert scope.api_key is not None and scope.api_key.id == "key-1"
+
+
+def _refusing_after_a_describe() -> Normalizer:
+    """A pass that captioned the image and then refused the request for a later block."""
+
+    async def normalize(target: NormalizationTarget) -> tuple[int, CompletionUsage | None]:
+        refusal = ProviderAttachmentRefusedError("the later block cannot be served")
+        refusal.vision_usage = _VISION_USAGE
+        raise refusal
+
+    return normalize
+
+
+def _dropping_mid_upload(claimed: asyncio.Event) -> Normalizer:
+    """A pass that captioned the image, then is cancelled while an upload is in flight."""
+
+    async def normalize(target: NormalizationTarget) -> tuple[int, CompletionUsage | None]:
+        claimed.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            # What ``normalize_request_messages`` does: the upload had already been
+            # paid for, so the usage rides out on the instance and is raised again.
+            attach_vision_usage(exc, _VISION_USAGE)
+            raise
+        raise AssertionError("the pass should have been cancelled")
+
+    return normalize
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_is_returned_and_refunded_when_billing_the_describe_call_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Billing runs before the refund, so its failure must not skip the refund or replace the refusal."""
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=None)
+
+    async def failing_log_usage(**kwargs: Any) -> float:
+        raise RuntimeError("the usage row could not be written")
+
+    monkeypatch.setattr(pipeline, "log_usage", failing_log_usage)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _resolve(_config(), _refusing_after_a_describe())
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "the later block cannot be served"
+    assert recorder.refunded == 1
+    assert recorder.reconciled == []
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_request_bills_the_describe_call_before_it_refunds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that disconnects during the upload cancels the pass, and its describe call stays billed."""
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=None)
+    order: list[str] = []
+
+    async def fake_reconcile(db: Any, handle: Any, actual_cost: float) -> None:
+        recorder.reconciled.append(actual_cost)
+        order.append("billed")
+
+    async def fake_refund(db: Any, handle: Any) -> None:
+        recorder.refunded += 1
+        order.append("refunded")
+
+    monkeypatch.setattr(pipeline, "reconcile_reservation", fake_reconcile)
+    monkeypatch.setattr(pipeline, "refund_reservation", fake_refund)
+
+    claimed = asyncio.Event()
+    task = asyncio.create_task(_resolve(_config(), _dropping_mid_upload(claimed)))
+    await claimed.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert order == ["billed", "refunded"]
+    assert len(recorder.usage_logged) == 1
+    assert recorder.usage_logged[0]["usage_override"] is _VISION_USAGE
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_failed_to_bill_still_refunds_and_still_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed describe row is retried as the request ends, so its spend lands before the refund."""
+    recorder = _Recorder()
+    recorder.install(monkeypatch, topup_status=402)
+    calls: list[str] = []
+
+    async def flaky_log_usage(**kwargs: Any) -> float:
+        calls.append(kwargs["model"])
+        if len(calls) == 1:
+            raise RuntimeError("the usage row could not be written")
+        recorder.usage_logged.append(kwargs)
+        return 0.01
+
+    monkeypatch.setattr(pipeline, "log_usage", flaky_log_usage)
+
+    # A 402 from the top-up then ends the request through the refusal handler.
+    with pytest.raises(HTTPException) as exc_info:
+        await _resolve(_config())
+
+    assert exc_info.value.status_code == 402
+    assert calls == ["gpt-4o-mini", "gpt-4o-mini"]
+    assert len(recorder.usage_logged) == 1
+    assert recorder.reconciled == [0.01]
+    assert recorder.refunded == 1

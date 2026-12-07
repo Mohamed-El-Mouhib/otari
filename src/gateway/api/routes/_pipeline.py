@@ -256,6 +256,7 @@ from gateway.services.code_execution import (
     SandboxContainerRegistry,
     names_provider_container,
 )
+from gateway.services.content_normalizer import attach_vision_usage, vision_usage_of
 from gateway.services.files import SandboxFileBridge
 from gateway.services.guardrail_catalog import (
     held_arguments,
@@ -439,6 +440,7 @@ from gateway.services.tools import (
     read_web_fetch_max_uses,
     read_web_search_max_uses,
     refuse_shadowed_builtin_tools,
+    run_to_completion,
     screened_backend,
     tools_to_price,
     unfunded_tool_detail,
@@ -3227,15 +3229,40 @@ async def resolve_request_context(
                 started=price_facts.at,
             )
 
-        async def _bill_refused_vision_side_call(exc: BaseException) -> None:
-            # A pass that runs an image describe call and then refuses the request
-            # has already paid for it, so the refusal's usage is billed as it leaves.
-            # Setting it to None keeps a refusal billed once.
-            if not isinstance(exc, TenancyError) or exc.vision_usage is None:
-                return
-            usage = exc.vision_usage
-            exc.vision_usage = None
-            await _bill_vision(usage)
+        def _take_vision_usage(exc: BaseException) -> CompletionUsage | None:
+            # A pass that runs an image describe call and then ends before the
+            # request is served, by refusal or by cancellation, has already paid
+            # for it. Clearing it keeps one ending billed once.
+            usage = vision_usage_of(exc)
+            if usage is not None:
+                attach_vision_usage(exc, None)
+            return usage
+
+        # The describe usage a row failed to bill after normalization, carried to
+        # whichever handler ends the request so the spend is still written.
+        unbilled_vision: CompletionUsage | None = None
+
+        async def _settle_before_refusing(refusal: BaseException | None, stranded: CompletionUsage | None) -> None:
+            # Billing writes on the request's session, and a cancellation that
+            # arrives there would cut the write off with the request, so on a drop
+            # it runs to completion and is raised again once it has. A billing
+            # failure is logged and dropped: it must not replace the refusal or
+            # the drop the caller already has, and the refund still runs.
+            dropped = isinstance(refusal, asyncio.CancelledError)
+            usage = _take_vision_usage(refusal) if refusal is not None else None
+            if usage is None:
+                usage = stranded
+            if usage is not None:
+                try:
+                    if dropped:
+                        await run_to_completion(_bill_vision(usage))
+                    else:
+                        await _bill_vision(usage)
+                except asyncio.CancelledError:
+                    logger.warning("vision billing was cut off for a dropped request")
+                except Exception as exc:  # noqa: BLE001 - never raised in place of the refusal
+                    logger.error("vision billing failed as the request ended: %s", exc)
+            await refund_reservation(db, reservation)
 
         try:
             # The caller's own workspace, not the resolved one: the key's for
@@ -3268,7 +3295,18 @@ async def resolve_request_context(
             # in the except path releases only the main reservation; the
             # vision spend is committed independently and stays billed).
             if vision_usage is not None:
-                await _bill_vision(vision_usage)
+                try:
+                    await _bill_vision(vision_usage)
+                except asyncio.CancelledError:
+                    # The describe call is already paid for and the pass returned,
+                    # so the row is written to the end rather than lost with the drop.
+                    await run_to_completion(_bill_vision(vision_usage))
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a failed row still refunds and refuses
+                    # Retried in the handlers below, so however this request then
+                    # ends the describe spend is written before the hold goes.
+                    unbilled_vision = vision_usage
+                    logger.error("vision billing failed after normalization: %s", exc)
             # Attachments expanded the payload, so the stored inputs must
             # follow or a later fallover would reprice against the pre-
             # normalization size.
@@ -3296,18 +3334,20 @@ async def resolve_request_context(
                     strategy=config.budget_strategy,
                 )
         except HTTPException:
-            await refund_reservation(db, reservation)
+            await _settle_before_refusing(None, unbilled_vision)
             raise
-        except asyncio.CancelledError:
-            # A client that disconnects during an attachment upload, which can run for minutes.
-            await refund_reservation(db, reservation)
+        except asyncio.CancelledError as exc:
+            # A client that disconnects during an attachment upload, which can run
+            # for minutes. A describe call it ran was still paid for, and the
+            # usage rides on the instance the request is already unwinding.
+            await _settle_before_refusing(exc, unbilled_vision)
             raise
         except TenancyError as exc:
-            await _bill_refused_vision_side_call(exc)
-            await refund_reservation(db, reservation)
+            # A refusal a content pass raised after running a describe call carries
+            # that call's usage; the request is refused as it was, and still billed.
+            await _settle_before_refusing(exc, unbilled_vision)
             raise domain_error(adapter, exc) from exc
         except CountryNotServedError as exc:
-            await _bill_refused_vision_side_call(exc)
             await refund_reservation(db, reservation)
             detail = exc.gate.refusal_detail(model)
             await log_gateway_rejection(
@@ -3328,8 +3368,7 @@ async def resolve_request_context(
             )
             raise _country_refusal(adapter, detail) from exc
         except Exception as exc:
-            await _bill_refused_vision_side_call(exc)
-            await refund_reservation(db, reservation)
+            await _settle_before_refusing(None, unbilled_vision)
             logger.error("Request setup failed after reservation: %s", exc)
             raise adapter.error(
                 500,

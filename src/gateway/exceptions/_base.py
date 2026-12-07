@@ -15,8 +15,8 @@ class TenancyError(Exception):
     # The ``Otari-Error-Code`` a caller maps this refusal by, when it has one.
     error_code: str | None = None
     # The describe-call usage the refused request already incurred, which the
-    # caller still bills. Set where the refusal is raised or re-raised after a
-    # content pass ran one (see ``content_normalizer``).
+    # request route bills as it refuses. Set where a content pass raised the
+    # refusal after running one (see ``normalize_request_messages``).
     vision_usage: CompletionUsage | None = None
 
     def __init__(self, message: str):

@@ -180,6 +180,7 @@ from gateway.services.tools._organization_mcp_servers import (
 )
 from gateway.services.tools._provider_tools import provider_tools
 from gateway.services.tools._registry import BUILTIN_TOOLS, native_rendering
+from gateway.services.tools._run_to_completion import run_to_completion
 from gateway.services.tools._sandbox_credential import (
     SANDBOX_KEY_ENV,
     SandboxCredentialStatus,
@@ -438,6 +439,7 @@ __all__ = [
     "check_test_input",
     "reset_search_tool_cache",
     "run_connection_test",
+    "run_to_completion",
     "run_search_tool_refresher",
     "SANDBOX_KEY_ENV",
     "SandboxCredentialStatus",

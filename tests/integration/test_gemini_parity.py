@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Generator
+from decimal import Decimal
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -24,8 +25,11 @@ from any_llm.types.messages import MessageResponse, MessageUsage, TextBlock
 from fastapi.testclient import TestClient
 from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from gateway.core.config import API_KEY_HEADER, API_ROOT, GatewayConfig, ModelCapabilityConfig
+from gateway.models.users import User
 from gateway.services.files import FileService
 
 from .conftest import ALL_KEY_SCOPES, build_test_client
@@ -306,13 +310,50 @@ def _text_only_gemini(config: GatewayConfig) -> None:
     config.vision_describe_model = "openai:gpt-4o-mini"
 
 
+# The describe model at $0.15 in and $0.60 out per million tokens, so the 40 and 10
+# tokens the side-call reports cost exactly $0.000012.
+_DESCRIBE_IN = Decimal("0.15")
+_DESCRIBE_OUT = Decimal("0.60")
+_DESCRIBE_COST = Decimal(40) * _DESCRIBE_IN / Decimal(1_000_000) + Decimal(10) * _DESCRIBE_OUT / Decimal(1_000_000)
+
+
+@pytest.fixture
+def priced_vision(small_inline_client: TestClient, master_key_header: dict[str, str], db_session: Session) -> None:
+    """Price both models, so the main request holds a reservation and the describe call settles a cost of its own."""
+    for model_key, price_in, price_out in (
+        ("openai:gpt-4o-mini", _DESCRIBE_IN, _DESCRIBE_OUT),
+        (_GEMINI, Decimal("0.30"), Decimal("2.50")),
+    ):
+        response = small_inline_client.post(
+            f"{API_ROOT}/pricing",
+            json={
+                "model_key": model_key,
+                "input_price_per_million": str(price_in),
+                "output_price_per_million": str(price_out),
+            },
+            headers=master_key_header,
+        )
+        assert response.status_code == 200, response.text
+    db_session.expire_all()
+
+
+def _spent_and_held(db_session: Session) -> tuple[Decimal, Decimal]:
+    db_session.expire_all()
+    users = db_session.scalars(select(User)).all()
+    return sum((user.spend for user in users), Decimal("0")), sum((user.reserved for user in users), Decimal("0"))
+
+
 def test_a_describe_call_before_a_later_refusal_is_billed_once(
-    small_inline_client: TestClient, test_config: GatewayConfig, master_key_header: dict[str, str]
+    small_inline_client: TestClient,
+    test_config: GatewayConfig,
+    master_key_header: dict[str, str],
+    priced_vision: None,
+    db_session: Session,
 ) -> None:
     """The image is captioned, then a foreign file is refused: the caption was paid for and is still billed.
 
     The describe call is the vision model's own spend, incurred before the refusal, and refunding the
-    main reservation must not drop it.
+    main reservation must not drop it or leave the hold open.
     """
     _text_only_gemini(cast(Any, small_inline_client.app).state.config)
     headers = _key_header(small_inline_client, test_config, scopes=ALL_KEY_SCOPES)
@@ -332,10 +373,17 @@ def test_a_describe_call_before_a_later_refusal_is_billed_once(
     assert len(rows) == 1
     assert rows[0]["prompt_tokens"] == 40
     assert rows[0]["completion_tokens"] == 10
+    spent, held = _spent_and_held(db_session)
+    assert spent == _DESCRIBE_COST.quantize(Decimal("0.000001"))
+    assert held == Decimal("0")
 
 
 def test_a_describe_call_on_a_served_request_is_billed_once(
-    small_inline_client: TestClient, test_config: GatewayConfig, master_key_header: dict[str, str]
+    small_inline_client: TestClient,
+    test_config: GatewayConfig,
+    master_key_header: dict[str, str],
+    priced_vision: None,
+    db_session: Session,
 ) -> None:
     _text_only_gemini(cast(Any, small_inline_client.app).state.config)
     headers = _key_header(small_inline_client, test_config)
@@ -350,6 +398,14 @@ def test_a_describe_call_on_a_served_request_is_billed_once(
     assert len(rows) == 1
     assert rows[0]["prompt_tokens"] == 40
     assert rows[0]["completion_tokens"] == 10
+    spent, held = _spent_and_held(db_session)
+    # The served call is charged as well as the caption, 5 in and 2 out of the priced Gemini target, each
+    # charge rounded to the microdollar before they add up.
+    served = (Decimal(5) * Decimal("0.30") / Decimal(1_000_000)).quantize(Decimal("0.000001")) + (
+        Decimal(2) * Decimal("2.50") / Decimal(1_000_000)
+    ).quantize(Decimal("0.000001"))
+    assert spent == (_DESCRIBE_COST + served).quantize(Decimal("0.000001"))
+    assert held == Decimal("0")
 
 
 def test_gemini_is_served_on_responses(client: TestClient, api_key_header: dict[str, str]) -> None:
